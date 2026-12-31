@@ -707,8 +707,20 @@ save the source and diary."
     "/" 'evilnc-comment-or-uncomment-lines)
 
   (general-evil-define-key 'normal
-      '(python-mode-map python-ts-mode-map LaTeX-mode-map emacs-lisp-mode-map yaml-ts-mode-map)
+      '(LaTeX-mode-map yaml-ts-mode-map)
     "<tab>" 'my/smart-fold-toggle)
+
+  (general-evil-define-key 'normal
+      '(emacs-lisp-mode-map python-mode-map python-ts-mode-map web-mode-map
+        js-mode-map js-ts-mode-map typescript-ts-mode-map tsx-ts-mode-map
+        css-mode-map css-ts-mode-map markdown-ts-mode-map)
+    "<tab>" 'my/fold-at-line
+    "TAB" 'my/fold-at-line
+    "za" 'my/fold-at-line
+    "zc" 'my/fold-close
+    "zo" 'my/fold-open
+    "zM" 'my/fold-close-all
+    "zR" 'my/fold-open-all)
 
   ;; evil mode
   (general-def 'normal
@@ -6100,10 +6112,18 @@ otherwise add them all.  Task states and scheduling stay independent."
   (interactive)
   (+my/org-plan-toggle 'month))
 
+(defun my/org-skip-fold-end ()
+  "Keep normal-state TAB on a closing delimiter from jumping to its opener."
+  (and (evil-normal-state-p)
+       (not current-prefix-arg)
+       (let ((case-fold-search t))
+         (org-match-line (rx (* blank) (or ":end:" "#+end:" "#+end_"))))))
+
 (use-package org
   :ensure nil
   :commands (+my/open-org-agenda)
   :hook ((org-mode . org-indent-mode)
+         (org-cycle-tab-first . my/org-skip-fold-end)
          (org-mode . +org-enable-auto-update-cookies-h)
          (org-mode . (lambda () (show-paren-local-mode -1) (eldoc-mode -1))))
   :bind (:map org-mode-map
@@ -6112,6 +6132,7 @@ otherwise add them all.  Task states and scheduling stay independent."
   :init
   (setq
    org-id-link-to-org-use-id t
+   org-cycle-global-at-bob nil
    org-src-window-setup 'current-window
    org-element-use-cache t
    org-src-preserve-indentation nil
@@ -6272,6 +6293,13 @@ otherwise add them all.  Task states and scheduling stay independent."
                         ", '" 'org-edit-src-exit)
     (general-define-key :states '(normal)
                         :keymaps 'org-mode-map
+                        "<tab>" 'org-cycle
+                        "TAB" 'org-cycle
+                        "za" 'org-cycle
+                        "zc" 'org-fold-hide-subtree
+                        "zo" 'org-fold-show-subtree
+                        "zM" 'org-overview
+                        "zR" 'org-fold-show-all
                         "<return>" #'+org/dwim-at-point
                         )
     (local-leader-def
@@ -7127,17 +7155,169 @@ so the rule always wraps.  Rebuild the display to end at the edge."
   :hook (ediff-quit . winner-undo))
 
 ;;;; Fold
-;; Used for fold
+
+;; Match the header on this line only.  A generic toggle can walk up to
+;; an enclosing function, tag or outline heading from anywhere in its body.
+(defun my/fold-brace-end ()
+  "Find a multiline brace pair opening on this line, ignoring strings and comments."
+  (let ((eol (line-end-position))
+        (web (derived-mode-p 'web-mode))
+        end)
+    (while (and (not end) (search-forward "{" eol t))
+      (let* ((start (1- (point)))
+             (close
+              (if web
+                  (when (and (get-text-property start 'part-side)
+                             (not (web-mode-is-comment-or-string start)))
+                    (when-let* ((pos (web-mode-closing-paren-position
+                                      start (web-mode-part-end-position start))))
+                      (1+ pos)))
+                (unless (save-excursion (nth 8 (syntax-ppss start)))
+                  (scan-sexps start 1)))))
+        (when (and close (> close eol))
+          (setq end close))))
+    end))
+
+(defun my/fold-web-end ()
+  "Match the opening tag at point, or braces in embedded script and style."
+  (web-mode-scan)
+  (if (and (get-text-property (point) 'tag-beg)
+           (eq (get-text-property (point) 'tag-type) 'start))
+      (when-let* ((close (web-mode-tag-match-position))
+                  ((> close (point)))
+                  ((eq (get-text-property close 'tag-type) 'end))
+                  ((equal (get-text-property close 'tag-name)
+                          (get-text-property (point) 'tag-name)))
+                  (last (web-mode-tag-end-position close)))
+        (1+ last))
+    (my/fold-brace-end)))
+
+(defun my/markdown-heading-level (node)
+  "Return the level of an ATX or Setext heading NODE."
+  (if (equal (treesit-node-type node) "setext_heading")
+      (if (equal (treesit-node-type (treesit-node-child node -1 t))
+                 "setext_h1_underline") 1 2)
+    (save-excursion
+      (goto-char (treesit-node-start node))
+      (skip-chars-forward " \t")
+      (skip-chars-forward "#"))))
+
+(defun my/fold-markdown-end ()
+  "Find the end of a Markdown section or paired code fence starting here."
+  (when-let* ((at (treesit-node-at (point) 'markdown))
+              (node (treesit-parent-until
+                     at (rx bos (or "atx_heading" "setext_heading"
+                                    "fenced_code_block") eos) t))
+              ((<= (pos-bol) (treesit-node-start node) (point))))
+    (if (equal (treesit-node-type node) "fenced_code_block")
+        (let ((last (treesit-node-child node -1 t)))
+          (when (equal (treesit-node-type last) "fenced_code_block_delimiter")
+            (goto-char (treesit-node-end last))
+            (pos-eol)))
+      (let ((level (my/markdown-heading-level node)))
+        (while (and (setq node (treesit-search-forward
+                                node (rx bos (or "atx_heading" "setext_heading") eos)))
+                    (or (not (equal (treesit-node-type (treesit-node-parent node))
+                                    "section"))
+                        (> (my/markdown-heading-level node) level))))
+        (goto-char (if node (treesit-node-start node) (point-max)))
+        (skip-chars-backward " \t\n")
+        (pos-eol)))))
+
+(defun my/fold-code-end ()
+  "Return the end of a multiline construct beginning on this line."
+  (save-excursion
+    (back-to-indentation)
+    (let* ((eol (line-end-position))
+           (end
+            (condition-case nil
+                (cond
+                 ((derived-mode-p 'emacs-lisp-mode)
+                  (when (and (eq (char-after) ?\() (not (nth 8 (syntax-ppss))))
+                    (scan-sexps (point) 1)))
+                 ((derived-mode-p 'python-base-mode)
+                  (when (and (not (nth 8 (syntax-ppss)))
+                             (python-info-looking-at-beginning-of-block)
+                             (python-nav-end-of-block))
+                    (point)))
+                 ((derived-mode-p 'markdown-ts-mode) (my/fold-markdown-end))
+                 ((derived-mode-p 'web-mode) (my/fold-web-end))
+                 (t (my/fold-brace-end)))
+              (scan-error nil))))
+      (and end (> end eol) end))))
+
+(defun my/fold-at-line (&optional action)
+  "Toggle a fold starting here, or explicitly perform ACTION (open or close)."
+  (interactive)
+  (save-excursion
+    (let* ((beg (line-end-position))
+           (ov (and (bound-and-true-p hs-minor-mode) (hs-overlay-at beg))))
+      (cond
+       ((derived-mode-p 'markdown-ts-mode)
+        ;; Notify markdown-ts-appear so inline images and tables follow the fold.
+        (when-let* ((end (my/fold-code-end)))
+          (outline-flag-region beg end (if action (eq action 'close)
+                                         (not (outline-invisible-p beg))))
+          end))
+       ((and (bound-and-true-p outli-mode) (outline-on-heading-p))
+        (if (or (eq action 'open)
+                (and (not action) (outline-invisible-p beg)))
+            (outline-show-subtree)
+          (outline-hide-subtree)))
+       (ov
+        (when (and (= beg (overlay-start ov)) (not (eq action 'close)))
+          (delete-overlay ov)))
+       ((not (eq action 'open))
+        (when-let* ((end (my/fold-code-end)))
+          (unless (bound-and-true-p hs-minor-mode)
+            (require 'hideshow)
+            (hs-minor-mode 1))
+          (hs-make-overlay beg end 'code)))))))
+
+(defun my/fold-open ()
+  (interactive)
+  (my/fold-at-line 'open))
+
+(defun my/fold-close ()
+  (interactive)
+  (my/fold-at-line 'close))
+
+(defun my/fold-open-all ()
+  (interactive)
+  (when (bound-and-true-p hs-minor-mode) (hs-show-all))
+  (when (or (bound-and-true-p outli-mode) (derived-mode-p 'markdown-ts-mode))
+    (outline-show-all)))
+
+(defun my/fold-close-all ()
+  "Close outermost code blocks without scanning their bodies again."
+  (interactive)
+  (let ((origin (point)))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((header (point))
+              (result (my/fold-close)))
+          (cond
+           ((and (derived-mode-p 'markdown-ts-mode) result)
+            (goto-char result))
+           ((and (bound-and-true-p outli-mode) (outline-on-heading-p))
+            (outline-end-of-subtree))
+           ((bound-and-true-p hs-minor-mode)
+            (when-let* ((ov (hs-overlay-at (line-end-position))))
+              (goto-char (overlay-end ov)))))
+          (when (and (<= header origin (point)) (invisible-p origin))
+            (setq origin header)))
+        (forward-line 1)))
+    (goto-char origin)))
 
 (defun my/smart-fold-toggle ()
   "Toggle fold based on the active minor mode."
   (interactive)
   (cond
-   ;; 如果启用了 treesit-fold，优先使用它 (Python, JS, Rust 等)
    ((bound-and-true-p treesit-fold-mode)
     (treesit-fold-toggle))
 
-   ;; 如果是 LaTeX 或 Elisp (通常使用 outline-minor-mode)
+   ;; LaTeX
    ((bound-and-true-p outline-minor-mode)
     (outline-toggle-children))
 
@@ -7145,18 +7325,20 @@ so the rule always wraps.  Rebuild the display to end at the edge."
    (t
     (evil-toggle-fold))))
 
+(defun my/enable-treesit-fold ()
+  "Leave modes with line-based folding to hideshow."
+  (unless (derived-mode-p 'emacs-lisp-mode 'python-base-mode 'web-mode
+                          'js-mode 'js-ts-mode 'typescript-ts-mode 'tsx-ts-mode
+                          'css-mode 'css-ts-mode)
+    (treesit-fold-mode 1)))
+
 (use-package treesit-fold
   :ensure (:host github :repo "emacs-tree-sitter/treesit-fold")
-  :hook (prog-mode . treesit-fold-mode)
+  :commands treesit-fold-mode
+  :hook (prog-mode . my/enable-treesit-fold)
   :config
-  (setq treesit-fold-summary-format " <...%d lines...> ")
-  ;; 绑定到 Evil 标准键位
-  (with-eval-after-load 'evil
-    (define-key evil-normal-state-map (kbd "za") 'treesit-fold-toggle)
-    (define-key evil-normal-state-map (kbd "zc") 'treesit-fold-close)
-    (define-key evil-normal-state-map (kbd "zo") 'treesit-fold-open)
-    (define-key evil-normal-state-map (kbd "zM") 'treesit-fold-close-all)
-    (define-key evil-normal-state-map (kbd "zR") 'treesit-fold-open-all)))
+  ;; treesit-fold registers its own Evil handlers when the mode is active.
+  (setq treesit-fold-summary-format " <...%d lines...> "))
 
 (use-package vimish-fold
   :ensure t
