@@ -578,9 +578,23 @@ save the source and diary."
 
 (use-package breadcrumb
   :ensure (:host github :repo "joaotavora/breadcrumb")
-  ;;  FIXME: it is slow..
   :hook ((prog-mode org-mode LaTeX-mode) . breadcrumb-local-mode)
-  )
+  :config
+  (defun +my/breadcrumb-update-delay ()
+    "Give large buffers more idle time before rebuilding Imenu."
+    (setq-local breadcrumb-idle-time
+                (if (>= (buffer-size) (* 128 1024)) 2.5
+                  (default-value 'breadcrumb-idle-time))))
+
+  (defun +my/breadcrumb-setup-delay ()
+    ;; Check again on save so growing files need no per-keystroke hook.
+    (if breadcrumb-local-mode
+        (progn
+          (+my/breadcrumb-update-delay)
+          (add-hook 'after-save-hook #'+my/breadcrumb-update-delay nil t))
+      (remove-hook 'after-save-hook #'+my/breadcrumb-update-delay t)
+      (kill-local-variable 'breadcrumb-idle-time)))
+  (add-hook 'breadcrumb-local-mode-hook #'+my/breadcrumb-setup-delay))
 
 (use-package server
   :ensure nil
@@ -1731,14 +1745,26 @@ Quit if no candidate is selected."
   :after corfu
   :demand t
   :bind (("C-x C-f" . cape-file)
-         ("C-x C-l" . cape-line))
+         ("C-x C-l" . cape-line)
+         ("C-x /" . cape-dabbrev))
   :config
   ;; Search case-insensitively unless the typed prefix has an uppercase letter.
   (setq dabbrev-upcase-means-case-search t)
 
+  (defun +my/cape-buffer-dabbrev ()
+    "Limit automatic word completion to this buffer.  Use C-x / across buffers."
+    ;; Cape scans lazily, when Corfu queries the returned table.
+    (pcase (cape-dabbrev)
+      (`(,beg ,end ,table . ,props)
+       (cl-list* beg end
+                 (lambda (string pred action)
+                   (let ((cape-dabbrev-buffer-function #'current-buffer))
+                     (funcall table string pred action)))
+                 props))))
+
   ;; Eglot adds and removes its own local CAPF. Keep mode-specific sources.
   (add-hook 'completion-at-point-functions #'cape-file)
-  (add-hook 'completion-at-point-functions #'cape-dabbrev t))
+  (add-hook 'completion-at-point-functions #'+my/cape-buffer-dabbrev t))
 
 (use-package corfu-english-helper
   :after cape
@@ -1817,9 +1843,8 @@ It handles the case of remote files as well."
 (use-package gcmh
   :hook (elpaca-after-init . gcmh-mode)
   :init
-  (setq gcmh-idle-delay 'auto
-        gcmh-auto-idle-delay-factor 10
-        gcmh-high-cons-threshold (* 64 1024 1024)))
+  (setq gcmh-idle-delay 3
+        gcmh-high-cons-threshold (* 128 1024 1024)))
 
 (use-package restart-emacs
   :commands restart-emacs)
@@ -1892,7 +1917,7 @@ It handles the case of remote files as well."
   (add-to-list 'super-save-triggers 'eglot-rename)
   (add-to-list 'super-save-triggers 'consult-buffer)
   (setq super-save-exclude '(".gpg"))
-  (setq super-save-idle-duration 0.4)
+  (setq super-save-idle-duration 1.2)
   (setq save-silently t)
   (setq super-save-auto-save-when-idle t)
   (add-to-list 'super-save-predicates (lambda () (not (and (featurep 'tempel) tempel--active))))
@@ -3508,7 +3533,8 @@ Otherwise it builds `prettify-code-symbols-alist' according to
   :hook ((find-file . diff-hl-mode)
          (vc-dir-mode . diff-hl-dir-mode)
          (dired-mode . diff-hl-dired-mode-unless-remote))
-  :init (setq diff-hl-draw-borders nil)
+  :init (setq diff-hl-draw-borders nil
+              diff-hl-update-async (>= emacs-major-version 31))
   :config
   ;; Set fringe style
   (setq-default fringes-outside-margins t)
