@@ -54,35 +54,22 @@
 
 
 ;;; Const
-;; Load env
-(let ((my-env-file (expand-file-name "env" user-emacs-directory)))
-  ;; 仅在 GUI 或 Daemon 模式下，且文件存在时运行
-  (when (and (or (display-graphic-p) (daemonp))
-             (file-readable-p my-env-file))
-    (with-temp-buffer
-      (insert-file-contents my-env-file)
-      ;; 按行处理，更清晰
-      (dolist (line (split-string (buffer-string) "\n" t))
-        ;; 忽略注释行 (#开头) 和空行
-        (unless (string-prefix-p "#" line)
-          (let ((parts (split-string line "=" t)))
-            ;; 确保至少有一个 "=" 分割 key 和 value
-            (when (cdr parts)
-              (let ((key (car parts))
-                    ;; Value 可能是 "A=B=C" 这种形式，需要把剩下的拼回去
-                    (val (mapconcat #'identity (cdr parts) "=")))
-                ;; 使用 Emacs 内置 API 设置环境变量
-                (setenv key val)))))))
+(defun +my/load-env (file)
+  "Import printenv output from FILE, splitting only at the first equals sign."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    (while (re-search-forward "^\\([^#= \t\n][^=\n]*\\)=\\(.*\\)$" nil t)
+      (setenv (match-string-no-properties 1) (match-string-no-properties 2))))
+  (when-let* ((path (getenv "PATH")))
+    (setq exec-path (append (parse-colon-path path) (list exec-directory))))
+  (when-let* ((shell (getenv "SHELL"))
+              ((not (string-empty-p shell))))
+    (setq shell-file-name shell)))
 
-    ;; 环境变量加载完毕后，根据新的 PATH 更新 exec-path
-    (let ((new-path (getenv "PATH")))
-      (when new-path
-        (setq exec-path (split-string new-path path-separator))))
-
-    ;; 根据新的 SHELL 更新 shell-file-name
-    (let ((new-shell (getenv "SHELL")))
-      (when new-shell
-        (setq shell-file-name new-shell)))))
+(let ((file (expand-file-name "env" user-emacs-directory)))
+  (when (and (or (display-graphic-p) (daemonp)) (file-readable-p file))
+    (+my/load-env file)))
 
 ;; UserInfo
 (setq user-full-name "theFool32")
@@ -365,7 +352,9 @@ Keep dependency ordering, conditions, bindings, and mode hooks intact."
     (if (derived-mode-p 'dired-mode)
         (car (dired-get-marked-files))
       (read-file-name "File:" default-directory buffer-file-name))))
-  (call-process-shell-command (concat "qlmanage -p \"" (expand-file-name file) "\"")))
+  (when (file-remote-p file)
+    (user-error "Quick Look requires a local file"))
+  (start-process "quick-look" nil "qlmanage" "-p" (expand-file-name file)))
 
 (defun +my/org-datetree-find-date-create (&optional time)
   "Return the Archived container under TIME's diary date, creating it if needed."
@@ -876,13 +865,6 @@ save the source and diary."
     "aa" '(gptel-add :wk "Add")
     "as" '(gptel-send :wk "Send")
     "ar" '(gptel-rewrite :wk "Rewrite")
-    "ac" '(+my/claude-ide :wk "Claude")
-    "aC" '(claude-code-ide-menu :wk "Claude menu")
-    "aR" '(+my/claude-ide-resume :wk "Claude resume")
-    "aT" '(+my/claude-tmux-attach :wk "Claude attach")
-    "ae" '(+my/claude-compose :wk "Claude prompt")
-    "ai" '(+my/claude-compose-add-ref :wk "Claude mention")
-    "at" '(claude-code-ide-toggle :wk "Claude toggle")
 
     "p" '(:wk "Project")
     "pp" '(project-switch-project :wk "Switch project")
@@ -1601,7 +1583,7 @@ TYPES is the mode-specific types configuration."
   (setq completion-styles '(orderless basic)
         completion-category-defaults nil
         orderless-component-separator #'orderless-escapable-split-on-space
-        completion-category-overrides '((file (flex styles basic partial-completion)))))
+        completion-category-overrides '((file (styles flex basic partial-completion)))))
 
 (use-package marginalia
   :hook (+my/first-input . marginalia-mode)
@@ -1746,35 +1728,17 @@ Quit if no candidate is selected."
      "C-k" 'my/tempel-expand-or-next)))
 
 (use-package cape
-  :after (corfu tempel)
+  :after corfu
+  :demand t
   :bind (("C-x C-f" . cape-file)
          ("C-x C-l" . cape-line))
-  :hook (((org-mode emacs-lisp-mode)
-          . (lambda () (my/set-capf (seq-find #'functionp completion-at-point-functions))))
-         (eglot-managed-mode . (lambda () (my/set-capf 'lsp-capf))))
-  :init
-  ;; Defined here, not in `:config': the mode hooks below run as soon as a
-  ;; buffer opens, which can precede this package's (deferred) load.
-  (defun my/convert-super-capf (arg-capf)
-    (list
-     #'cape-file
-     (cape-capf-super arg-capf)
-     #'tmux-capf
-     ))
-
-  (defun my/set-capf (capf)
-    "Set up cape and tmux completion on top of CAPF."
-    (when (functionp capf)
-      (setq-local completion-at-point-functions (my/convert-super-capf capf))))
-
   :config
   ;; Search case-insensitively unless the typed prefix has an uppercase letter.
   (setq dabbrev-upcase-means-case-search t)
 
-  ;; Without LOCAL, `add-hook' changes the default for every buffer.
-  (add-hook 'completion-at-point-functions #'cape-dabbrev)
+  ;; Eglot adds and removes its own local CAPF. Keep mode-specific sources.
   (add-hook 'completion-at-point-functions #'cape-file)
-  )
+  (add-hook 'completion-at-point-functions #'cape-dabbrev t))
 
 (use-package corfu-english-helper
   :after cape
@@ -1788,9 +1752,8 @@ Quit if no candidate is selected."
 
 (use-package tmux-capf
   :ensure (:host github :repo "theFool32/tmux-capf" :files ("*.el" "*.sh"))
-  :bind (("C-x C-t" . tmux-capf))
-  :after cape
-  :commands tmux-capf)
+  ;; Capturing every pane is synchronous. Only do it on explicit request.
+  :bind (("C-x C-t" . tmux-capf)))
 
 
 ;;; Utils
@@ -1916,6 +1879,10 @@ It handles the case of remote files as well."
   (setf (alist-get 'selected-node vundo-glyph-alist) ?X
         (alist-get 'node vundo-glyph-alist) ?O))
 
+(defvar +my/super-saving nil)
+(defvar-local +my/format-pending nil
+  "An automatic save skipped the formatter since the last explicit save.")
+
 (use-package super-save
   :ensure (:host github :repo "theFool32/super-save")
   :hook (window-setup . super-save-mode)
@@ -1932,11 +1899,10 @@ It handles the case of remote files as well."
   (add-to-list 'super-save-predicates (lambda () (not (and (boundp 'corfu--frame) (frame-live-p corfu--frame) (frame-visible-p corfu--frame)))))
   (add-to-list 'super-save-predicates (lambda () (not (and (boundp 'rime--preedit-overlay) rime--preedit-overlay))))
 
-  (defun +super-save-without-format (&optional idle-trigger)
-    (let ((before-save-hook (remove 'format-all--buffer-from-hook before-save-hook)))
-      (when (super-save-p)
-        (save-buffer))))
-  (advice-add 'super-save-command :override '+super-save-without-format))
+  (defun +super-save-without-format (save &rest args)
+    (let ((+my/super-saving t))
+      (apply save args)))
+  (advice-add 'super-save-command :around #'+super-save-without-format))
 
 
 (use-package ztree
@@ -2081,7 +2047,7 @@ It handles the case of remote files as well."
 ;; SaveAllBuffers
 ;;;###autoload
 (defun save-all-buffers ()
-  "Instead of `save-buffer', save all opened buffers by calling `save-some-bffers' with ARG t."
+  "Save all changed files, including those awaiting formatting."
   (interactive)
   (save-some-buffers t))
 (with-eval-after-load 'general
@@ -2535,10 +2501,8 @@ kill all magit buffers for this repo."
   ;; Keep the native module out of the package tree: an update rebuilds the
   ;; build directory and deletes the module under a running Emacs.
   (ghostel-module-directory (expand-file-name "var/ghostel/" user-emacs-directory))
-  ;; Emacs has been crashing inside GC's interval marking while Claude's TUI
-  ;; streamed output through the process filter.  Keep every redraw on the
-  ;; coalescing timer instead of doing it inside the filter, and halve the
-  ;; scrollback each terminal materializes (fewer property intervals to mark).
+  ;; Coalesce redraws outside the process filter and limit the number of
+  ;; scrollback text properties the garbage collector has to mark.
   (ghostel-immediate-redraw-interval 0.0)
   (ghostel-max-scrollback (* 2 1024 1024))
   :config
@@ -2572,9 +2536,7 @@ kill all magit buffers for this repo."
   :hook (ghostel-mode . evil-ghostel-mode)
   :bind (:map evil-ghostel-mode-map
               ;; Alt-screen TUIs never pass the gate; go straight to editing.
-              ("C-c l" . +my/ghostel-force-line-mode)
-              ;; Compose the Claude prompt in a real Emacs buffer.
-              ("C-c C-e" . +my/claude-compose)))
+              ("C-c l" . +my/ghostel-force-line-mode)))
 
 (use-package popterm
   :commands (+popterm-toggle-dwim +popterm-register-shortcut)
@@ -2937,1047 +2899,6 @@ focus-guard which reclaims focus back to the posframe."
   (gptel-default-mode 'markdown-ts-mode)
   :config
   (add-to-list 'gptel-prompt-prefix-alist '(markdown-ts-mode . "### ")))
-
-;;;; Claude Code
-;; Full Claude Code TUI in a ghostel buffer, with an MCP bridge so Claude
-;; can read the current file, region, and diagnostics, and review edits in
-;; ediff.
-(use-package claude-code-ide
-  :ensure (:host github :repo "manzaltu/claude-code-ide.el")
-  :commands (claude-code-ide claude-code-ide-menu claude-code-ide-resume
-             claude-code-ide-continue claude-code-ide-send-prompt
-             claude-code-ide-clear-selection claude-code-ide-switch-to-buffer)
-  :custom
-  (claude-code-ide-terminal-backend 'ghostel)
-  ;; Regular windows: they can be split, and two sessions can sit side by
-  ;; side with their own prompt under each.
-  (claude-code-ide-use-side-window nil)
-  ;; Inline renderer: the whole transcript stays in the buffer, so evil
-  ;; motions and search reach past the current screen.  The fullscreen
-  ;; renderer only works around vterm/eat flicker; under ghostel the
-  ;; jitter came from uneven row heights (see `+my/claude-terminal-setup').
-  (claude-code-ide-no-flicker nil)
-  ;; ESC stays with evil so insert state can be left as usual.  Interrupt
-  ;; is `C-c C-c' (ghostel's direct SIGINT), Claude's own ESC equivalent.
-  (claude-code-ide-ghostel-evil-escape 'evil)
-  :bind (("C-c C-'" . claude-code-ide-menu))
-  :config
-  (claude-code-ide-emacs-tools-setup))
-
-(defun +my/claude-terminal-p ()
-  "Return non-nil in a Claude Code terminal buffer."
-  (string-prefix-p "*claude-code[" (buffer-name)))
-
-;; Rows only stay put when every glyph has the same height.  With the
-;; Latin and CJK fonts mixed, `✻'/`⏺'/CJK rows are taller than `✽'/`·'
-;; rows, so the spinner alone resizes its row each frame and ghostel
-;; re-anchors the whole screen up and down.  One font covering both keeps
-;; every row equal; whatever it lacks may shrink into the cell.
-(defun +my/claude-terminal-setup ()
-  "Set up a Claude terminal: one font, and follow output unless reading."
-  (when (+my/claude-terminal-p)
-    (face-remap-add-relative 'default :family "Sarasa Term SC")
-    (setq-local ghostel-glyph-scale-floor 0.0)
-    (add-hook 'post-command-hook #'+my/claude-terminal--track-reading nil t)))
-
-(add-hook 'ghostel-mode-hook #'+my/claude-terminal-setup)
-
-;; Typing goes to the prompt buffer; the terminal is for reading, so open
-;; it in normal state instead of ghostel's usual insert state.  The
-;; prompt is the other way round.
-(with-eval-after-load 'evil
-  (add-to-list 'evil-buffer-regexps '("\\`\\*claude-code\\[" . normal))
-  (add-to-list 'evil-buffer-regexps '("\\`\\*claude-prompt\\[" . insert)))
-
-;; In normal state evil-ghostel stops the window from following output
-;; as soon as point is off the live cursor, which is at once since point
-;; does not move with the output there.  Follow unless the user is
-;; actually reading above the live output.  Ghostel only re-anchors
-;; windows that are still at the bottom, so returning to the output
-;; scrolls back explicitly.
-(defvar-local +my/claude-terminal--reading nil
-  "Non-nil while the user reads the scrollback of a Claude terminal.")
-
-(defun +my/claude-terminal-follow ()
-  "Scroll this Claude terminal back to its live output and keep following."
-  (setq +my/claude-terminal--reading nil)
-  (dolist (window (get-buffer-window-list (current-buffer) nil t))
-    (ghostel--anchor-window window t)))
-
-(defun +my/claude-terminal--track-reading ()
-  "Read while point is above the live cursor's row; follow otherwise."
-  (when-let* (((not (eq this-command 'mwheel-scroll)))
-              (cursor (bound-and-true-p ghostel--cursor-char-pos))
-              (row (save-excursion
-                     (goto-char (min cursor (point-max)))
-                     (line-beginning-position))))
-    (cond ((< (point) row)
-           (setq +my/claude-terminal--reading t))
-          (+my/claude-terminal--reading
-           (+my/claude-terminal-follow)))))
-
-(defun +my/claude-terminal--after-wheel (event &rest _)
-  "Read while EVENT's wheeling leaves a Claude terminal off the bottom."
-  (let ((window (posn-window (event-start event))))
-    (when (window-live-p window)
-      (with-current-buffer (window-buffer window)
-        (when (+my/claude-terminal-p)
-          (if (ghostel--window-anchored-p window)
-              (when +my/claude-terminal--reading
-                (+my/claude-terminal-follow))
-            (setq +my/claude-terminal--reading t)))))))
-
-(advice-add 'mwheel-scroll :after #'+my/claude-terminal--after-wheel)
-
-(defun +my/claude-terminal--anchor-inhibit (orig window force)
-  "Let a Claude terminal follow its output unless the user is reading.
-ORIG is evil-ghostel's veto, called with WINDOW and FORCE elsewhere."
-  (if (+my/claude-terminal-p)
-      (and (not force) +my/claude-terminal--reading)
-    (funcall orig window force)))
-
-(advice-add 'evil-ghostel--anchor-inhibit :around
-            #'+my/claude-terminal--anchor-inhibit)
-
-(defun +my/claude-terminal--anchored-p (orig window &optional body-pixel-height)
-  "Count a Claude terminal window showing its tail as anchored.
-ORIG is `ghostel--window-anchored-p', which estimates the window's
-capacity with `default-line-height'.  The terminal's remapped font
-draws shorter rows, so the last lines fit while that estimate says
-they do not: the window is declared off the bottom, never re-anchors,
-and following stalls.  A window whose `window-end' reaches
-`point-max' shows the live output by definition."
-  (or (funcall orig window body-pixel-height)
-      (with-current-buffer (window-buffer window)
-        (and (+my/claude-terminal-p)
-             (eql (window-end window t) (point-max))))))
-
-(advice-add 'ghostel--window-anchored-p :around
-            #'+my/claude-terminal--anchored-p)
-
-(defun +my/claude--screen-tail (&optional chars)
-  "Return the last CHARS (default 8000) characters of this terminal.
-The inline renderer keeps the whole transcript, so only the tail
-reflects what is on screen now."
-  (let ((text (or (and (bound-and-true-p ghostel--term)
-                       (ghostel--copy-all-text ghostel--term))
-                  "")))
-    (substring text (max 0 (- (length text) (or chars 8000))))))
-
-;;;; Claude profiles and prompts
-(defun +my/claude-profiles ()
-  "Return alist of (LABEL . SETTINGS-FILE) for Claude provider profiles.
-
-Profiles are `settings-*.json' files next to `~/.claude/settings.json',
-the same files the CLI's `--settings' takes.  The active file comes
-last."
-  (require 'json)
-  (mapcar
-   (lambda (path)
-     (let* ((name (file-name-nondirectory path))
-            (label (if (string= name "settings.json")
-                       "active"
-                     (replace-regexp-in-string
-                      "\\`settings-\\(.*\\)\\.json\\'" "\\1" name)))
-            (env (ignore-errors
-                   (let ((json-object-type 'alist))
-                     (alist-get 'env (json-read-file path)))))
-            (host (and env (alist-get 'ANTHROPIC_BASE_URL env)))
-            (model (and env (alist-get 'ANTHROPIC_MODEL env))))
-       (cons (format "%-24s %s  %s" label (or host "official") (or model ""))
-             path)))
-   (append (sort (directory-files "~/.claude" t "\\`settings-.*\\.json\\'") #'string<)
-           (list (expand-file-name "~/.claude/settings.json")))))
-
-(defvar +my/claude-profile-history nil
-  "Profiles picked by `+my/claude-ide'; the last one is the default.")
-
-(defun +my/claude-ide (&optional resume)
-  "Start Claude Code for a chosen provider profile.
-
-The profile goes to the CLI as `--settings', overriding
-`~/.claude/settings.json'.  With prefix RESUME, resume a session."
-  (interactive "P")
-  (require 'claude-code-ide)
-  (let* ((profiles (+my/claude-profiles))
-         (settings (cdr (assoc (completing-read "Claude profile: "
-                                                (mapcar #'car profiles)
-                                                nil t nil
-                                                '+my/claude-profile-history
-                                                (car +my/claude-profile-history))
-                               profiles)))
-         (process-environment (+my/claude--environment))
-         (claude-code-ide-cli-extra-flags
-          (concat (or claude-code-ide-cli-extra-flags "") " --settings "
-                  (shell-quote-argument settings))))
-    ;; On resume the CLI shows its own session picker; don't steal focus
-    ;; from it.  The flag clears when a prompt window is opened.
-    (setq +my/claude-compose--skip resume)
-    (if resume (claude-code-ide-resume) (claude-code-ide))))
-
-(defun +my/claude-ide-resume ()
-  "Resume a Claude Code session for a chosen provider profile."
-  (interactive)
-  (+my/claude-ide t))
-
-;;;; Claude sessions survive Emacs
-;; The CLI runs inside tmux, so closing Emacs (or the daemon restarting)
-;; only detaches the ghostel client and the agent keeps working.  Killing
-;; the buffer is the one deliberate way to end a session, and it kills the
-;; tmux session with it.  `+my/claude-keep-tmux-sessions' protects the
-;; sessions that a restart tears down on purpose.
-(defvar +my/claude-keep-tmux-sessions nil
-  "Non-nil while buffer kills must leave their tmux sessions running.")
-
-(defvar +my/claude--tmux-name nil
-  "Tmux session name being started by `claude-code-ide--create-terminal-session'.")
-
-(defvar-local +my/claude--tmux-session nil
-  "Tmux session this terminal buffer drives, when it has one.")
-
-(defun +my/claude--tmux-session-name (session-id)
-  "Return a tmux-safe session name for SESSION-ID."
-  (concat "claude-ide-" (replace-regexp-in-string "[^A-Za-z0-9_-]" "-" session-id)))
-
-(defun +my/claude--tmux-kill-session ()
-  "Kill this buffer's tmux session when the buffer is closed by hand.
-
-A live client process means someone closed the buffer.  A dead one means
-the session outlived it: either Emacs is exiting (the client was killed,
-or the restart script closed the buffer) or the agent itself exited, and
-in both cases the session is left alone."
-  (when (and +my/claude--tmux-session
-             (not +my/claude-keep-tmux-sessions)
-             (process-live-p (get-buffer-process (current-buffer))))
-    (ignore-errors
-      (call-process "tmux" nil nil nil "kill-session" "-t" +my/claude--tmux-session))))
-
-(defun +my/claude--tmux-exec (orig buffer program &rest args)
-  "Run the Claude PROGRAM of BUFFER in a tmux session through ghostel.
-ORIG is `ghostel-exec'.  The tmux server owns the process, so the PTY
-Emacs holds is only a client and closing Emacs detaches instead of
-killing the agent.  The environment travels with the command: the
-server keeps its own environment from whenever it started."
-  (if (not +my/claude--tmux-name)
-      (apply orig buffer program args)
-    (let ((variables (seq-filter
-                      (lambda (entry)
-                        (string-match-p
-                         "\\`\\(CLAUDE_CODE_SSE_PORT\\|CLAUDE_CODE_NO_FLICKER\\|TERM_PROGRAM\\|FORCE_CODE_TERMINAL\\)="
-                         entry))
-                      process-environment)))
-      ;; Detach, configure, then attach: the status bar is noise (Emacs
-      ;; draws the mode line) and setting it after attaching races the
-      ;; session's creation.
-      (let* ((tmux (shell-quote-argument (or (executable-find "tmux") "tmux")))
-             (name (shell-quote-argument +my/claude--tmux-name))
-             (command (mapconcat #'shell-quote-argument (cons program (car args)) " "))
-             (script (concat tmux " new-session -d -s " name " -- /usr/bin/env "
-                             (mapconcat #'shell-quote-argument variables " ") " "
-                             command " ; " tmux " set-option -t " name " status off ; "
-                             "exec " tmux " attach -t " name)))
-        (apply orig buffer "/bin/sh" (list "-c" script) (cdr args))))))
-
-(advice-add 'ghostel-exec :around #'+my/claude--tmux-exec)
-
-(defun +my/claude--tmux-start (orig buffer-name working-dir port continue resume session-id)
-  "Give the terminal ORIG creates a tmux session named after SESSION-ID."
-  (let ((+my/claude--tmux-name (and (executable-find "tmux")
-                                    (+my/claude--tmux-session-name session-id))))
-    (let ((result (funcall orig buffer-name working-dir port continue resume session-id)))
-      (when (and +my/claude--tmux-name (buffer-live-p (car result)))
-        (with-current-buffer (car result)
-          (setq-local +my/claude--tmux-session +my/claude--tmux-name)
-          (add-hook 'kill-buffer-hook #'+my/claude--tmux-kill-session nil t))
-        ;; Emacs already draws a mode line; the tmux status bar is noise.
-        (ignore-errors
-          (call-process "tmux" nil nil nil "set-option" "-t" +my/claude--tmux-name
-                        "status" "off")))
-      result)))
-
-(advice-add 'claude-code-ide--create-terminal-session :around #'+my/claude--tmux-start)
-
-(defun +my/claude-tmux-attach ()
-  "Attach to a Claude Code session still running in tmux."
-  (interactive)
-  (require 'claude-code-ide)
-  (let* ((names (ignore-errors
-                  (seq-filter (lambda (name) (string-prefix-p "claude-ide-" name))
-                              (process-lines "tmux" "list-sessions" "-F"
-                                             "#{session_name}"))))
-         (_ (unless names (user-error "No Claude Code session is running in tmux")))
-         (name (completing-read "Attach to: " names nil t))
-         (buffer-name (format "*claude-code[tmux %s]*"
-                              (substring name (length "claude-ide-"))))
-         (buffer (get-buffer-create buffer-name)))
-    (with-current-buffer buffer
-      (setq default-directory (or (ignore-errors
-                                    (string-trim
-                                     (process-lines "tmux" "display-message" "-p" "-t" name
-                                                    "#{pane_current_path}")))
-                                  default-directory))
-      (ghostel-exec buffer (or (executable-find "tmux") "tmux") (list "attach" "-t" name))
-      (setq-local +my/claude--tmux-session name)
-      (add-hook 'kill-buffer-hook #'+my/claude--tmux-kill-session nil t))
-    (pop-to-buffer buffer)))
-
-;; Raw terminal is the default interaction; line mode (and its Corfu
-;; completion) is opt-in via `C-c l' in the session buffer.
-
-;;;; Claude prompt compose buffer
-;; Write the prompt in a real Emacs buffer (Corfu, cape-file, kill ring),
-;; then paste it into the TUI with bracketed paste and send a return.  The
-;; TUI keeps its rendering; only the composing moves into Emacs.
-(defvar-local +my/claude-compose-session nil)
-
-(defvar +my/claude-compose--skip nil
-  "Non-nil while a start should leave focus to the agent's own prompt.")
-
-(defvar-local +my/claude-compose--picker-seen nil
-  "Non-nil once the resume picker showed in this terminal buffer.")
-
-(defvar-local +my/claude-compose--picker-focused nil
-  "Non-nil while this terminal holds the keyboard for a resume picker.")
-
-(defun +my/claude-compose--picker-focus (buffer)
-  "Give BUFFER the keyboard while its resume picker runs.
-The picker is navigated by typing and arrows, so its terminal has to be
-in insert state and ESC has to reach the CLI (to cancel) rather than
-evil.  Claude terminals normally open in normal state for reading."
-  (when-let* ((window (car (get-buffer-window-list buffer nil t))))
-    (select-frame-set-input-focus (window-frame window))
-    (select-window window))
-  (with-current-buffer buffer
-    (setq +my/claude-compose--picker-focused t)
-    (setq-local evil-ghostel--escape-mode 'terminal)
-    (when (eq evil-state 'normal)
-      (evil-insert-state))))
-
-(defun +my/claude-compose--picker-done (buffer)
-  "Hand BUFFER's ESC back to evil after its resume picker is answered."
-  (when (buffer-local-value '+my/claude-compose--picker-focused buffer)
-    (with-current-buffer buffer
-      (setq +my/claude-compose--picker-focused nil)
-      (setq-local evil-ghostel--escape-mode
-                  claude-code-ide-ghostel-evil-escape))))
-
-(defun +my/claude-compose--picking-p (buffer)
-  "Non-nil while BUFFER shows the CLI's resume picker.
-The picker needs the focus and its own up/down keys, so the compose
-window stays out of the way until it is gone.  Also records that the
-picker appeared, so a slow first draw cannot let the prompt open
-early."
-  (and +my/claude-compose--skip
-       (buffer-live-p buffer)
-       (with-current-buffer buffer
-         (when (ignore-errors
-                 (string-match-p "Resume session" (+my/claude--screen-tail 3000)))
-           (setq +my/claude-compose--picker-seen t)
-           (unless +my/claude-compose--picker-focused
-             (+my/claude-compose--picker-focus buffer))
-           t))))
-
-(defvar +my/claude-compose--busy nil
-  "Non-nil while the compose window is being set up.
-
-Selecting a window runs the package's window-selection bookkeeping,
-which can display the Claude buffer and re-enter this advice.")
-
-(defun +my/claude-compose--terminal ()
-  "Return the live terminal buffer of this compose buffer's session."
-  (let ((buffer (and +my/claude-compose-session
-                     (claude-code-ide-mcp-session-buffer
-                      +my/claude-compose-session))))
-    (if (buffer-live-p buffer)
-        buffer
-      (user-error "Claude session is gone"))))
-
-;;;;; Completion
-(defvar-local +my/claude-compose--files nil
-  "Cached project files for `@' completion; dropped after each send.")
-
-(defun +my/claude-project-files ()
-  "Return the current project's files relative to its root."
-  (when-let* ((project (project-current nil default-directory)))
-    (let ((root (project-root project)))
-      (mapcar (lambda (file) (file-relative-name file root))
-              (project-files project)))))
-
-(defun +my/claude-at-file-capf ()
-  "Complete the file after an `@' mention, fuzzily over the project.
-Paths starting with `/', `~' or `.' complete as plain file names."
-  (when (looking-back "\\(?:^\\|[[:space:]]\\)@\\([^[:space:]]*\\)"
-                      (max (point-min) (- (point) 200)))
-    (let ((path (match-string 1)))
-      (list (match-beginning 1) (match-end 1)
-            (or (and (not (string-match-p "\\`[/~.]" path))
-                     (or +my/claude-compose--files
-                         (setq +my/claude-compose--files
-                               (+my/claude-project-files))))
-                #'completion-file-name-table)
-            :exclusive 'no
-            ;; The mention is one character wide; without this Corfu's
-            ;; auto mode waits for `corfu-auto-prefix' letters.
-            :company-prefix-length t))))
-
-(defvar +my/claude-builtin-commands
-  '("add-dir" "advisor" "autocompact" "autofix-pr" "background" "branch"
-    "brief" "btw" "cd" "chrome" "color" "copy" "daemon" "design"
-    "design-login" "desktop" "diff" "doctor" "effort" "exit" "export" "fast"
-    "feedback" "focus" "fork" "help" "hooks" "ide" "install"
-    "install-github-app" "install-slack-app" "keybindings" "login" "logout"
-    "mcp" "memory" "mobile" "model" "passes" "permissions" "plan" "plugin"
-    "powerup" "privacy-settings" "radio" "reload-plugins" "remote-control"
-    "remote-env" "rename" "resume" "rewind" "scroll-speed" "session"
-    "setup-bedrock" "setup-vertex" "skill-doctor" "skills" "status"
-    "stickers" "stop" "tasks" "teleport" "terminal-setup" "theme" "tui"
-    "ultraplan" "ultrareview" "upgrade" "usage-credits" "voice" "web-setup"
-    "workflows")
-  "Slash commands only the interactive TUI offers (Claude Code 2.1.202).
-The CLI reports every other command, skills included, on request; see
-`+my/claude-fetch-commands'.")
-
-(defvar +my/claude--commands (make-hash-table :test 'equal)
-  "Project directory -> ((NAME . DESCRIPTION) ...) reported by the CLI.")
-
-(defun +my/claude--environment ()
-  "Return `process-environment' without the variables of an outer Claude.
-When Emacs itself was started from inside Claude Code, these leak in
-and make a new CLI a child of that session: it then appends to the
-parent transcript instead of its own project."
-  (seq-remove
-   (lambda (var)
-     (string-match-p
-      "\\`\\(?:CLAUDECODE\\|CLAUDE_CODE_SESSION_ID\\|CLAUDE_CODE_CHILD_SESSION\\|CLAUDE_CODE_ENTRYPOINT\\)="
-      var))
-   process-environment))
-
-(defun +my/claude-fetch-commands (dir)
-  "Ask the Claude CLI in the background which commands DIR offers.
-The SDK's `initialize' request lists commands, skills and their
-descriptions without starting a turn, so no model is called."
-  (let* ((default-directory dir)
-         (process-environment (+my/claude--environment))
-         (process
-          (make-process
-           :name "claude-commands"
-           :buffer (generate-new-buffer " *claude-commands*")
-           :command (list claude-code-ide-cli-path "-p" "--verbose"
-                          "--input-format" "stream-json"
-                          "--output-format" "stream-json"
-                          "--no-session-persistence")
-           :connection-type 'pipe
-           :noquery t
-           :sentinel
-           (lambda (process _event)
-             (unless (process-live-p process)
-               (with-current-buffer (process-buffer process)
-                 (goto-char (point-min))
-                 (while (not (eobp))
-                   (when-let* ((message (ignore-errors
-                                          (json-parse-buffer :object-type 'alist)))
-                               (commands (alist-get
-                                          'commands
-                                          (alist-get 'response
-                                                     (alist-get 'response message)))))
-                     (puthash dir
-                              (seq-keep
-                               (lambda (command)
-                                 (let ((name (alist-get 'name command)))
-                                   (unless (string-prefix-p "_" name)
-                                     (cons name (alist-get 'description command)))))
-                               commands)
-                              +my/claude--commands))
-                   (forward-line 1)))
-               (kill-buffer (process-buffer process)))))))
-    (process-send-string
-     process
-     "{\"type\":\"control_request\",\"request_id\":\"commands\",\"request\":{\"subtype\":\"initialize\"}}\n")
-    (process-send-eof process)))
-
-(defun +my/claude-slash-capf ()
-  "Complete a leading `/command' word, annotated with its description."
-  (when (looking-back "\\(?:^\\|[[:space:]]\\)/\\([a-z0-9:_-]*\\)"
-                      (line-beginning-position))
-    (let ((reported (gethash default-directory +my/claude--commands)))
-      (list (1- (match-beginning 1)) (match-end 1)
-            (mapcar (lambda (name) (concat "/" name))
-                    (delete-dups (append (mapcar #'car reported)
-                                         +my/claude-builtin-commands)))
-            :annotation-function
-            (lambda (candidate)
-              (when-let* ((description (cdr (assoc (substring candidate 1)
-                                                   reported))))
-                (concat "  " (truncate-string-to-width
-                              description 60 nil nil "…"))))
-            :exclusive 'no
-            ;; The slash is one character wide; without this Corfu's auto
-            ;; mode waits for `corfu-auto-prefix' letters.
-            :company-prefix-length t))))
-
-;;;;; History
-;; Read from the CLI's own `~/.claude/history.jsonl', so prompts typed in
-;; a plain terminal and in Emacs share one history per project.
-(defun +my/claude-history (project)
-  "Return the prompts sent in PROJECT, newest first, without duplicates."
-  (let ((file (expand-file-name "~/.claude/history.jsonl"))
-        (project (directory-file-name (expand-file-name project)))
-        prompts)
-    (when (file-readable-p file)
-      (with-temp-buffer
-        (insert-file-contents file)
-        (goto-char (point-min))
-        (while (not (eobp))
-          (when-let* ((entry (ignore-errors
-                               (json-parse-buffer :object-type 'alist
-                                                  :null-object nil)))
-                      ((equal (alist-get 'project entry) project))
-                      (display (alist-get 'display entry)))
-            (let ((pasted (alist-get 'pastedContents entry)))
-              ;; Long pastes are stored as placeholders; put the text back.
-              ;; Very long ones live in the paste cache, keyed by hash.
-              (push (replace-regexp-in-string
-                     "\\[Pasted text #\\([0-9]+\\)[^]]*\\]"
-                     (lambda (match)
-                       ;; The caller's `replace-match' needs the match data.
-                       (save-match-data
-                         (let* ((paste (alist-get (intern (match-string 1 match))
-                                                  pasted))
-                                (hash (alist-get 'contentHash paste))
-                                (cache (and hash
-                                            (expand-file-name
-                                             (concat hash ".txt")
-                                             "~/.claude/paste-cache"))))
-                           (or (alist-get 'content paste)
-                               (and cache (file-readable-p cache)
-                                    (with-temp-buffer
-                                      (insert-file-contents cache)
-                                      (buffer-string)))
-                               match))))
-                     display t t)
-                    prompts)))
-          (forward-line 1))))
-    (delete-dups (seq-remove #'string-blank-p prompts))))
-
-(defvar-local +my/claude-compose--history nil)
-(defvar-local +my/claude-compose--history-index -1)
-(defvar-local +my/claude-compose--draft nil
-  "The unsent text from before history browsing started.")
-
-(defun +my/claude-compose-history-prev (n)
-  "Replace the prompt with the Nth older prompt of this project."
-  (interactive "p")
-  (unless (memq last-command '(+my/claude-compose-history-prev
-                               +my/claude-compose-history-next))
-    (setq +my/claude-compose--history (+my/claude-history default-directory)
-          +my/claude-compose--history-index -1
-          +my/claude-compose--draft (buffer-string)))
-  (let ((index (+ +my/claude-compose--history-index n)))
-    (cond ((>= index (length +my/claude-compose--history))
-           (user-error "No older prompt"))
-          ((< index -1)
-           (user-error "No newer prompt")))
-    (setq +my/claude-compose--history-index index)
-    (erase-buffer)
-    (insert (if (< index 0)
-                +my/claude-compose--draft
-              (nth index +my/claude-compose--history)))))
-
-(defun +my/claude-compose-history-next (n)
-  "Replace the prompt with the Nth newer prompt, back to the draft."
-  (interactive "p")
-  (+my/claude-compose-history-prev (- n)))
-
-(defun +my/claude-compose-history-search ()
-  "Pick a prompt of this project from the history."
-  (interactive)
-  (let* ((candidates (mapcar (lambda (prompt)
-                               (cons (replace-regexp-in-string "\n" " ⏎ " prompt)
-                                     prompt))
-                             (+my/claude-history default-directory)))
-         (choice (completing-read
-                  "Claude history: "
-                  (lambda (string pred action)
-                    (if (eq action 'metadata)
-                        '(metadata (display-sort-function . identity)
-                                   (cycle-sort-function . identity))
-                      (complete-with-action action candidates string pred)))
-                  nil t)))
-    (erase-buffer)
-    (insert (cdr (assoc choice candidates)))))
-
-;;;;; Mode and commands
-(defvar +my/claude-compose-mode-map
-  (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "RET") #'+my/claude-compose-send)
-    (define-key map (kbd "<return>") #'+my/claude-compose-send)
-    (define-key map (kbd "C-j") #'newline)
-    (define-key map (kbd "M-p") #'+my/claude-compose-history-prev)
-    (define-key map (kbd "M-n") #'+my/claude-compose-history-next)
-    (define-key map (kbd "<backtab>") #'+my/claude-compose-cycle-mode)
-    map))
-
-(define-minor-mode +my/claude-compose-mode
-  "Minor mode for composing Claude prompts outside the terminal."
-  :lighter " Claude⤓"
-  :keymap +my/claude-compose-mode-map)
-
-;; Evil's state maps outrank minor-mode maps, and `C-c' is a prefix there.
-(with-eval-after-load 'evil
-  (evil-define-key '(insert normal emacs) +my/claude-compose-mode-map
-    (kbd "C-c C-o") #'+my/claude-compose-focus-terminal
-    (kbd "C-c C-r") #'+my/claude-compose-history-search
-    (kbd "C-c C-c") #'+my/claude-compose-interrupt
-    (kbd "C-c C-q") #'+my/claude-compose-send-key
-    (kbd "C-c RET") #'+my/claude-compose-send-return
-    (kbd "C-c <return>") #'+my/claude-compose-send-return
-    (kbd "C-c ?") #'+my/claude-compose-help))
-
-(defun +my/claude-compose-focus-terminal ()
-  "Move focus to the Claude terminal without closing the compose window."
-  (interactive)
-  (pop-to-buffer (+my/claude-compose--terminal)))
-
-(defun +my/claude-compose-interrupt ()
-  "Interrupt Claude's current turn, like ESC in the terminal."
-  (interactive)
-  (with-current-buffer (+my/claude-compose--terminal)
-    (claude-code-ide--terminal-send-escape)))
-
-(defun +my/claude-compose-send-return ()
-  "Send a bare return to Claude, e.g. to confirm a dialog's choice."
-  (interactive)
-  (with-current-buffer (+my/claude-compose--terminal)
-    (claude-code-ide--terminal-send-return)))
-
-(defun +my/claude-compose-cycle-mode ()
-  "Cycle Claude's permission mode (default, auto-accept, plan)."
-  (interactive)
-  (with-current-buffer (+my/claude-compose--terminal)
-    (ghostel-send-key "tab" "shift")))
-
-(defun +my/claude-compose-send-key ()
-  "Send the next key to Claude as typed, e.g. a dialog's 1, 2 or 3."
-  (interactive)
-  (with-current-buffer (+my/claude-compose--terminal)
-    (ghostel-send-next-key)))
-
-(defun +my/claude--count (needle haystack)
-  "Return how often NEEDLE occurs in HAYSTACK."
-  (let ((count 0) (start 0))
-    (while (setq start (string-search needle haystack start))
-      (setq count (1+ count)
-            start (+ start (length needle))))
-    count))
-
-(defun +my/claude-compose-send (&optional keep)
-  "Send the compose buffer to the Claude TUI.
-
-With prefix KEEP, leave the text in the buffer for another edit."
-  (interactive "P")
-  (let ((text (string-trim (buffer-string)))
-        (buffer (+my/claude-compose--terminal)))
-    (when (string-empty-p text)
-      (user-error "Empty prompt"))
-    (with-current-buffer buffer
-      ;; The return can overtake the paste on a busy (or still starting)
-      ;; TUI and submit an empty prompt.  Wait until the paste shows up:
-      ;; one more copy of its tail (ignoring the TUI's wrapping), or one
-      ;; more placeholder for a long paste.
-      (let* ((squash (lambda (s) (replace-regexp-in-string "[[:space:]]+" "" s)))
-             (screen (lambda () (funcall squash (+my/claude--screen-tail))))
-             (tail (funcall squash text))
-             (needle (substring tail (max 0 (- (length tail) 12))))
-             (placeholder "[Pastedtext#")
-             (before (funcall screen))
-             (needles (+my/claude--count needle before))
-             (placeholders (+my/claude--count placeholder before))
-             (deadline (+ (float-time) 3)))
-        (ghostel-paste-string text)
-        (while (and (< (float-time) deadline)
-                    (let ((now (funcall screen)))
-                      (not (or (> (+my/claude--count needle now) needles)
-                               (> (+my/claude--count placeholder now)
-                                  placeholders)))))
-          ;; Unlike `sit-for', this keeps waiting while input is pending.
-          (accept-process-output nil 0.05)))
-      (claude-code-ide--terminal-send-return)
-      ;; Whatever was being read, the answer is what matters now.
-      (+my/claude-terminal-follow))
-    (setq +my/claude-compose--files nil)
-    (unless keep (erase-buffer))))
-
-(defun +my/claude-compose-buffer-name (session)
-  "Return the compose buffer name belonging to SESSION."
-  (let* ((base (or (claude-code-ide-mcp-session-instance-name session)
-                   (file-name-nondirectory
-                    (directory-file-name
-                     (claude-code-ide-mcp-session-project-dir session)))))
-         (name (format "*claude-prompt[%s]*" base))
-         (existing (get-buffer name)))
-    (if (and existing
-             (not (eq (buffer-local-value '+my/claude-compose-session existing)
-                      session)))
-        (format "*claude-prompt[%s-%s]*" base
-                (substring (claude-code-ide-mcp-session-session-id session) 0 8))
-      name)))
-
-(defun +my/claude-compose (&optional session)
-  "Compose a prompt for this project's Claude session in a buffer.
-
-Opens automatically when a session starts; call it to get the input
-buffer back after closing it."
-  (interactive)
-  (require 'claude-code-ide)
-  (let* ((session (or session
-                      (bound-and-true-p +my/claude-compose-session)
-                      (claude-code-ide--resolve-session
-                       'auto "Compose to Claude instance: ")
-                      (user-error "No Claude Code session for this project")))
-	 (cwd (claude-code-ide-mcp-session-project-dir session))
-	 (shell (claude-code-ide-mcp-session-buffer session))
-	 (buffer (get-buffer-create (+my/claude-compose-buffer-name session)))
-	 ;; Prefer the tallest window: after a restore the session may be
-	 ;; shown in a leftover short window as well.
-	 (shell-window (and (buffer-live-p shell)
-			    (seq-reduce
-			     (lambda (best win)
-			       (if (> (window-height win) (window-height best))
-				   win best))
-			     (get-buffer-window-list shell nil t)
-			     (car (get-buffer-window-list shell nil t)))))
-	 (visible (get-buffer-window buffer))
-	 ;; The window the user switched to Claude in, if any.
-	 (selected-shell (and (buffer-live-p shell)
-			      (eq (window-buffer (selected-window)) shell)))
-	 (other-shell (and selected-shell
-			   (delq (selected-window)
-				 (get-buffer-window-list shell nil t))))
-	 (+my/claude-compose--busy t))
-    (setq +my/claude-compose--skip nil)
-    ;; Split the session's own window so the prompt always sits right
-    ;; under the Claude instance it belongs to.
-    (cond (visible (select-window visible))
-          ;; Switched into an existing terminal window: take that window
-          ;; over for the prompt instead of splitting yet another one.
-          ((and selected-shell other-shell
-                (>= (window-height (selected-window)) 8))
-           (switch-to-buffer buffer))
-          ((and shell-window (>= (window-height shell-window) 8))
-           ;; The prompt is a sliver: it gets the last lines, six at most,
-           ;; three when cramped.  The terminal above keeps the rest.
-           (let* ((height (window-height shell-window))
-                  (size (max 3 (min 6 (/ height 4)))))
-             (select-window (split-window shell-window (- height size) 'below))
-             (switch-to-buffer buffer)))
-          (t (pop-to-buffer buffer '((display-buffer-below-selected)
-                                     (window-height . 6)))))
-    ;; Keep the prompt pinned: switching buffers from it opens elsewhere
-    ;; instead of turning it into another buffer.
-    (set-window-dedicated-p (selected-window) t)
-    ;; Set up once: this runs again whenever the window is brought back,
-    ;; and that must not throw away an unsent draft.
-    (unless +my/claude-compose-mode
-      (+my/claude-compose--setup session cwd)
-      ;; First open only: ready to type.  Coming back later keeps the
-      ;; state the user left, e.g. normal after ESC.
-      (when (fboundp 'evil-insert-state)
-        (evil-insert-state))
-      ;; Activate after entering insert: activating in normal state makes
-      ;; evil deactivate it again, and a stale `current-input-method'
-      ;; then suppresses the real activation on insert entry.
-      (+my/claude-compose--rime))
-    ;; A buffer brought back was hidden, and may have lost its input
-    ;; method meanwhile; re-arm rime here rather than on the first key.
-    (+my/claude-compose--rime-heal)))
-
-(defun +my/claude-compose--setup (session cwd)
-  "Prepare the current buffer as SESSION's compose buffer in CWD."
-  (setq default-directory cwd)
-  (+my/claude-compose-mode 1)
-  (setq-local +my/claude-compose-session session)
-  (setq-local completion-at-point-functions
-              (list #'+my/claude-slash-capf #'+my/claude-at-file-capf
-                    #'cape-file))
-  (+my/claude-fetch-commands cwd)
-  (setq-local corfu-auto t)
-  (corfu-mode 1)
-  ;; Prompts are prose, not code: never reindent on newline or paste.
-  (electric-indent-local-mode -1)
-  (setq-local indent-line-function #'ignore)
-  ;; Write in Chinese by default (Rime when enabled); activation happens
-  ;; in `+my/claude-compose--rime' once the buffer is in insert state.
-  ;; Rime holds a leading `/' as the start of a symbol code, so the slash
-  ;; command never reaches the buffer and completion would not start.
-  (when (boundp 'rime-disable-predicates)
-    (setq-local rime-disable-predicates
-                (cons #'+my/claude-rime-command-key-p rime-disable-predicates)))
-  (add-hook 'post-command-hook #'+my/claude-compose--rime-heal nil t)
-  ;; Keep the keys on screen; the lighters alone are easy to forget.
-  (setq-local header-line-format '(:eval (+my/claude-compose--header))))
-
-(defun +my/claude-compose--rime ()
-  "Turn on `default-input-method' in the current compose buffer.
-Loads Rime first: `activate-input-method' does not autoload it, so a
-fresh session used to keep the first keystrokes ascii.  A failure only
-warns; the prompt still works without an input method."
-  (when default-input-method
-    (condition-case err
-        (progn
-          (when (string= default-input-method "rime")
-            (require 'rime nil t)
-            (when (fboundp 'rime--load-dynamic-module)
-              (unless (bound-and-true-p rime--lib-loaded)
-                (rime--load-dynamic-module)))
-            ;; A candidate posframe costs several ms per key here (child
-            ;; frame, font, placement); the echo-area overlay is an order
-            ;; of magnitude cheaper and the prompt is short.
-            (setq-local rime-show-candidate 'minibuffer))
-          ;; `current-input-method' can still name rime after
-          ;; `rime-deactivate' took the method itself down, and
-          ;; `activate-input-method' then skips activation because the
-          ;; name already matches.  Only a live method counts: `rime-mode'
-          ;; plus the local `input-method-function' it sets (the global
-          ;; default `list' passes every key through unconverted).
-          (unless (and (equal current-input-method default-input-method)
-                       (bound-and-true-p rime-mode)
-                       (local-variable-p 'input-method-function))
-            (when current-input-method
-              (deactivate-input-method))
-            (setq-local current-input-method nil)
-            (activate-input-method default-input-method))
-          (+my/claude-compose--rime-heal))
-      (error (message "Rime unavailable: %s" err)))))
-
-(defun +my/claude-compose--rime-heal ()
-  "Recover rime from the states that silently pass every key as ASCII.
-One is a composition map left installed after `rime-active-mode' went
-off; `rime-input-method' then takes the keys as unrelated and returns
-them unconverted.  The other is `current-input-method' still naming
-rime after `rime-deactivate' removed the method, where
-`activate-input-method' skips activation on the name alone and typing
-falls back to the identity `list' function."
-  (when (and (not (bound-and-true-p rime-active-mode))
-             (memq rime-active-mode-map overriding-terminal-local-map))
-    (internal-pop-keymap rime-active-mode-map 'overriding-terminal-local-map))
-  (when (and (string= (or current-input-method "") "rime")
-             (or (not (bound-and-true-p rime-mode))
-                 (not (local-variable-p 'input-method-function))))
-    (+my/claude-compose--rime)))
-
-(defun +my/claude-rime-command-key-p ()
-  "Let `/' and `@' through Rime in compose buffers.
-Rime holds a leading `/' as the start of a symbol code, so the slash
-command never reached the buffer and completion never started."
-  (memq (bound-and-true-p rime--current-input-key) '(?/ ?@)))
-
-(defun +my/claude-rime-pass-c-s (orig key)
-  "Hand `C-s' straight to the keymap in a compose buffer.
-ORIG is `rime-input-method'.  Rime takes C-s as a schema hotkey and
-eats it while a composition is open, so `isearch' would never start.
-Advising survives evil switching the input method off and on again."
-  (if (and (eq key ?\C-s)
-           (string-prefix-p "*claude-prompt[" (buffer-name)))
-      (progn (when (fboundp 'rime--clear-state)
-               (rime--clear-state))
-             (list key))
-    (funcall orig key)))
-
-(advice-add 'rime-input-method :around #'+my/claude-rime-pass-c-s)
-
-(defun +my/claude-reactivate-rime (&rest _)
-  "Re-arm Rime in compose buffers after a deploy restarted the module.
-`rime-deploy' finalizes the module and starts it again without
-selecting a schema; without this the prompt silently stays in ascii."
-  (when (fboundp 'rime-activate)
-    (dolist (buffer (buffer-list))
-      (when (string-prefix-p "*claude-prompt[" (buffer-name buffer))
-        (with-current-buffer buffer
-          (when default-input-method
-            (rime-activate default-input-method)
-            ;; The activation function leaves this nil in current Emacs.
-            (setq-local current-input-method default-input-method)
-            ;; A fresh session starts without a schema: take the first
-            ;; listed one, i.e. the configured default.
-            (when-let* ((schema (car (rime-lib-get-schema-list))))
-              (rime-lib-select-schema (car schema)))))))))
-
-(advice-add 'rime-deploy :after #'+my/claude-reactivate-rime)
-
-(defconst +my/claude-compose-keys
-  '(("RET" . "发送") ("C-j" . "换行") ("M-p/M-n" . "历史")
-    ("C-c C-c" . "中断") ("C-c RET" . "确认") ("C-c C-q" . "转发键")
-    ("S-TAB" . "模式") ("C-c C-r" . "搜历史") ("C-u RET" . "留稿")
-    ("C-c C-o" . "去终端"))
-  "Compose buffer keys, most useful first: the header shows what fits.")
-
-(defun +my/claude-compose--key-label (key)
-  "Format KEY, a (KEYS . DESCRIPTION) pair, for display."
-  (concat (propertize (car key) 'face 'bold) " " (cdr key)))
-
-(defun +my/claude-compose--header ()
-  "Return as many compose keys as fit the window, then the help key."
-  (let* ((help (concat " " (+my/claude-compose--key-label '("C-c ?" . "全部"))))
-         (room (- (window-max-chars-per-line) (string-width help)))
-         (line ""))
-    (catch 'full
-      (dolist (key +my/claude-compose-keys)
-        (let ((item (concat " " (+my/claude-compose--key-label key))))
-          (when (> (+ (string-width line) (string-width item)) room)
-            (throw 'full nil))
-          (setq line (concat line item)))))
-    (concat line help)))
-
-(defun +my/claude-compose-help ()
-  "Show every compose buffer key."
-  (interactive)
-  (message "%s" (mapconcat #'+my/claude-compose--key-label
-                           +my/claude-compose-keys "   ")))
-
-(defun +my/claude-compose-ensure (buffer &optional attempts)
-  "Open the compose buffer for BUFFER once its session is ready.
-
-On resume the CLI's own session picker runs first; wait for it to go
-away before taking focus."
-  (when (buffer-live-p buffer)
-    (let ((session (with-current-buffer buffer
-                     (claude-code-ide--buffer-session))))
-      (cond ((and session
-                  ;; Do not race the picker's first draw.
-                  (or (not +my/claude-compose--skip)
-                      (buffer-local-value '+my/claude-compose--picker-seen buffer))
-                  (not (+my/claude-compose--picking-p buffer)))
-             (+my/claude-compose--picker-done buffer)
-             (+my/claude-compose session))
-            ;; A picker can stay up for as long as the reader needs, so the
-            ;; retry budget only applies once it is gone.
-            ((or (+my/claude-compose--picking-p buffer)
-                 (< (or attempts 0) 240))
-             (run-at-time 0.5 nil #'+my/claude-compose-ensure
-                          buffer (1+ (or attempts 0))))))))
-
-(defun +my/claude-compose-on-start (orig &rest args)
-  "Open the compose buffer as soon as a Claude session starts."
-  (prog1 (apply orig args)
-    (when (derived-mode-p 'ghostel-mode)
-      (setq-local +my/claude-compose--picker-seen nil)
-      (setq-local +my/claude-compose--picker-focused nil)
-      (run-at-time 0.5 nil #'+my/claude-compose-ensure (current-buffer)))))
-
-(advice-add 'claude-code-ide--apply-ghostel-evil-escape :around
-            #'+my/claude-compose-on-start)
-
-(defun +my/claude-compose-on-switch (orig buffer &rest args)
-  "Bring an existing compose window back when BUFFER is shown again."
-  (prog1 (apply orig buffer args)
-    (when-let* (((not +my/claude-compose--busy))
-                ((not +my/claude-compose--skip))
-                (session (claude-code-ide--buffer-session buffer))
-                (compose (get-buffer (+my/claude-compose-buffer-name session)))
-                ((not (eq (get-buffer-window compose) (selected-window)))))
-      (let ((+my/claude-compose--busy t))
-        (+my/claude-compose session)))))
-
-(advice-add 'claude-code-ide--display-buffer-in-side-window :around
-            #'+my/claude-compose-on-switch)
-
-(defun +my/claude-compose-restore (buffer &optional attempts)
-  "Reopen BUFFER's hidden compose window, retrying while it settles."
-  (when (and (buffer-live-p buffer)
-             (not +my/claude-compose--busy)
-             (not +my/claude-compose--skip)
-             (eq (window-buffer (selected-window)) buffer))
-    (let ((compose (ignore-errors
-                     (get-buffer (+my/claude-compose-buffer-name
-                                  (claude-code-ide--buffer-session buffer))))))
-      (cond ((and compose (not (get-buffer-window compose)))
-             (let ((+my/claude-compose--busy t))
-               (+my/claude-compose (claude-code-ide--buffer-session buffer))))
-            ((and (not compose) (< (or attempts 0) 3))
-             (run-at-time 0.2 nil #'+my/claude-compose-restore
-                          buffer (1+ (or attempts 0))))))))
-
-(defvar +my/claude-compose--timer nil
-  "Pending restore timer; window switches fire the hook repeatedly.")
-
-(defun +my/claude-compose-on-buffer-change (frame)
-  "Restore the prompt when the selected window starts showing Claude.
-Plain `switch-to-buffer' does not go through the package's display
-path, so watch window buffer changes.  The hook passes the FRAME."
-  (let ((buffer (window-buffer (selected-window))))
-    ;; `claude-code-ide' is deferred outside daemon mode, so this global
-    ;; hook runs before the package defines its internal accessor.
-    (when (and (fboundp 'claude-code-ide--buffer-session)
-               (eq (window-frame (selected-window)) frame)
-               (claude-code-ide--buffer-session buffer))
-      (when (timerp +my/claude-compose--timer)
-        (cancel-timer +my/claude-compose--timer))
-      (setq +my/claude-compose--timer
-            (run-at-time 0.05 nil #'+my/claude-compose-restore buffer)))))
-
-(add-hook 'window-buffer-change-functions #'+my/claude-compose-on-buffer-change)
-
-(defun +my/claude-compose-cleanup (orig session &rest args)
-  "Drop SESSION's compose buffer when the session is cleaned up."
-  (let ((name (ignore-errors (+my/claude-compose-buffer-name session))))
-    (prog1 (apply orig session args)
-      (when-let* ((buffer (and name (get-buffer name))))
-        (when-let* ((window (get-buffer-window buffer)))
-          (quit-window nil window))
-        (kill-buffer buffer)))))
-
-(advice-add 'claude-code-ide--cleanup-session :around
-            #'+my/claude-compose-cleanup)
-
-(defun +my/claude-compose-on-hide (orig session &rest args)
-  "Hide SESSION's prompt together with its terminal.
-The prompt window is dedicated, so it would otherwise stay behind as
-an empty input box; showing the terminal again brings it back."
-  (let* ((terminal (claude-code-ide-mcp-session-buffer session))
-         (hiding (and terminal (get-buffer-window terminal)))
-         (compose (and hiding
-                       (get-buffer-window
-                        (ignore-errors (+my/claude-compose-buffer-name session))))))
-    (prog1 (apply orig session args)
-      (when (and (window-live-p compose)
-                 (not (one-window-p nil (window-frame compose))))
-        (delete-window compose)))))
-
-(advice-add 'claude-code-ide--toggle-existing-window :around
-            #'+my/claude-compose-on-hide)
-
-(defun +my/claude-compose-add-ref ()
-  "Mention the current file, or the region's lines, in the Claude prompt."
-  (interactive)
-  (require 'claude-code-ide)
-  (let* ((file (or (buffer-file-name)
-                   (user-error "Buffer is not visiting a file")))
-         (session (or (claude-code-ide--resolve-session
-                       'auto "Mention in Claude instance: ")
-                      (user-error "No Claude Code session for this project")))
-         (root (claude-code-ide-mcp-session-project-dir session))
-         (lines (when (use-region-p)
-                  (let ((beg (line-number-at-pos (region-beginning)))
-                        ;; A line-wise region ends at the next line's start.
-                        (end (save-excursion
-                               (goto-char (region-end))
-                               (if (and (bolp) (> (point) (region-beginning)))
-                                   (1- (line-number-at-pos))
-                                 (line-number-at-pos)))))
-                    (if (= beg end)
-                        (format "#L%d" beg)
-                      (format "#L%d-%d" beg end)))))
-         (ref (concat "@" (if (file-in-directory-p file root)
-                              (file-relative-name file root)
-                            (abbreviate-file-name file))
-                      lines)))
-    (deactivate-mark)
-    (when (bound-and-true-p evil-local-mode)
-      (evil-normal-state))
-    (+my/claude-compose session)
-    (unless (or (bolp) (memq (char-before) '(?\s ?\t)))
-      (insert " "))
-    (insert ref " ")))
 
 ;;; UI
 ;;;; UI-config
@@ -4589,8 +3510,6 @@ Otherwise it builds `prettify-code-symbols-alist' according to
          (dired-mode . diff-hl-dired-mode-unless-remote))
   :init (setq diff-hl-draw-borders nil)
   :config
-  (add-hook 'after-change-major-mode-hook 'diff-hl-update-once)
-
   ;; Set fringe style
   (setq-default fringes-outside-margins t)
 
@@ -4839,7 +3758,6 @@ Use Evil's delete registers and support repeating with `.'."
     "cd" '(eglot-find-declaration :wk "Jump to definition")
     "cF" '(eglot-find-implementation :wk "Find implementation")
     "cD" '(eglot-find-typeDefinition :wk "Find type definition"))
-  (fset 'lsp-capf 'eglot-completion-at-point)
   (setq eglot-stay-out-of '(flymake))
   (setq eglot-sync-connect 0
         eglot-connect-timeout 10
@@ -4860,9 +3778,12 @@ Use Evil's delete registers and support repeating with `.'."
 (use-package eglot-booster
   :ensure (:host github :repo "jdtsmith/eglot-booster")
   :if (executable-find "emacs-lsp-booster")
-  :commands (eglot-booster-mode)
   :after eglot
+  :demand t
   :config
+  ;; Buffer local server I/O while keeping Emacs' native JSON reader.
+  (setq eglot-booster-io-only t
+        eglot-booster-no-remote-boost t)
   (eglot-booster-mode 1))
 
 ;;;; Utils
@@ -4928,7 +3849,6 @@ Use Evil's delete registers and support repeating with `.'."
          (prog-mode . format-all-mode))
   :config
   ;; Ruff's isort rules (I) sort imports, then `ruff format' formats.
-  ;; super-save strips format-all's save hook, so only manual saves run this.
   (define-format-all-formatter ruff-isort
     (:executable "ruff")
     (:install "pip install ruff")
@@ -4938,7 +3858,46 @@ Use Evil's delete registers and support repeating with `.'."
               executable "check" "--select" "I" "--fix" "--exit-zero" "--silent"
               "--stdin-filename" (or (buffer-file-name) (buffer-name)) "-")))
   (setq-default format-all-formatters
-                '(("Python" ruff-isort ruff))))
+                '(("Python" ruff-isort ruff)))
+
+  (defun +my/forget-pending-format ()
+    (setq +my/format-pending nil))
+
+  (defun +my/format-on-explicit-save (format-buffer)
+    (if +my/super-saving
+        (progn
+          (setq +my/format-pending t)
+          (add-hook 'after-revert-hook #'+my/forget-pending-format nil t))
+      (prog1 (funcall format-buffer)
+        (+my/forget-pending-format))))
+  (advice-add 'format-all--buffer-from-hook :around #'+my/format-on-explicit-save)
+
+  (defun +my/format-pending-p ()
+    (and +my/format-pending (not +my/super-saving)
+         buffer-file-name (not buffer-read-only) (not (buffer-modified-p))
+         (memq #'format-all--buffer-from-hook before-save-hook)
+         (verify-visited-file-modtime (current-buffer))))
+
+  (defun +my/save-pending-format (save &rest args)
+    "Run the deferred formatter once, without forcing an unchanged file to disk."
+    (if (+my/format-pending-p)
+        (save-restriction
+          (widen)
+          (format-all--buffer-from-hook)
+          (let ((before-save-hook (remove #'format-all--buffer-from-hook before-save-hook)))
+            (apply save args)))
+      (apply save args)))
+  (advice-add 'basic-save-buffer :around #'+my/save-pending-format)
+
+  ;; Both save-all commands otherwise filter out clean buffers before saving.
+  (defun +my/save-all-pending-formats (&rest _)
+    (dolist (buffer (buffer-list))
+      (when (buffer-local-value '+my/format-pending buffer)
+        (with-current-buffer buffer
+          (when (+my/format-pending-p)
+            (save-buffer))))))
+  (advice-add 'save-all-buffers :before #'+my/save-all-pending-formats)
+  (advice-add 'evil-write-all :before #'+my/save-all-pending-formats))
 
 ;;;; Language
 ;;;;; Python
@@ -6112,6 +5071,9 @@ otherwise add them all.  Task states and scheduling stay independent."
   (interactive)
   (+my/org-plan-toggle 'month))
 
+(defvar my/org--agenda-editing nil)
+(defvar my/org--agenda-changed-buffers nil)
+
 (defun my/org-skip-fold-end ()
   "Keep normal-state TAB on a closing delimiter from jumping to its opener."
   (and (evil-normal-state-p)
@@ -6142,7 +5104,12 @@ otherwise add them all.  Task states and scheduling stay independent."
    org-hide-emphasis-markers t
    org-export-backends (quote (html icalendar latex md))
    org-use-speed-commands t
-   org-confirm-babel-evaluate 'nil
+   org-confirm-babel-evaluate
+   (lambda (_language _body)
+     (not (and buffer-file-name
+               (not (file-remote-p buffer-file-name))
+               (not (string-empty-p +self/org-base-dir))
+               (file-in-directory-p buffer-file-name org-directory))))
    org-directory (expand-file-name +self/org-base-dir)
    org-ellipsis " ▼ "
    org-babel-python-command "python3"
@@ -6175,29 +5142,20 @@ otherwise add them all.  Task states and scheduling stay independent."
   (setq org-habit-graph-column 60)
 
   ;; babel
-  (defun my/org-babel-execute-src-block (&optional _arg info _params)
-    "Load the current Org Babel language on demand."
-    (let* ((lang (downcase (or (nth 0 info) "")))
-           (sym (cond
-                 ((member lang '("c" "cpp" "c++"))
-                  'C)
-                 ((member lang '("sh" "shell" "bash" "zsh" "fish" "dash" "ksh" "mksh" "ash" "csh"))
-                  'shell)
-                 ((string-prefix-p "jupyter" lang)
-                  'jupyter)
-                 (t
-                  (intern lang))))
-           (backup-languages org-babel-load-languages)
-           (pair (assoc sym backup-languages)))
-      (unwind-protect
-          (org-babel-do-load-languages
-           'org-babel-load-languages
-           (list (cons sym t)))
-        (setq-default org-babel-load-languages
-                      (if pair
-                          backup-languages
-                        (append (list (cons sym t)) backup-languages))))))
-  (advice-add 'org-babel-execute-src-block :before #'my/org-babel-execute-src-block )
+  (defun my/org-babel-execute-src-block (&optional _arg info &rest _)
+    "Load the Babel backend for INFO or the source block at point."
+    (when-let* ((lang (car (or info (org-babel-get-src-block-info 'light))))
+                ((string-match-p (rx bos (+ (any alnum "_+.-")) eos) lang))
+                ((not (fboundp (intern-soft (concat "org-babel-execute:" lang))))))
+      (let ((backend
+             (pcase (downcase lang)
+               ((or "c" "cpp" "c++") 'C)
+               ((or "sh" "shell" "bash" "zsh" "fish" "dash" "ksh" "mksh" "ash" "csh") 'shell)
+               ((pred (string-prefix-p "jupyter")) 'jupyter)
+               (_ (intern lang)))))
+        (when (require (intern (format "ob-%s" backend)) nil t)
+          (setf (alist-get backend org-babel-load-languages) t)))))
+  (advice-add 'org-babel-execute-src-block :before #'my/org-babel-execute-src-block)
 
   ;; ui
   ;; (set-face-attribute 'org-table nil :family "Sarasa Mono SC" :weight 'semi-bold)
@@ -6483,8 +5441,21 @@ otherwise add them all.  Task states and scheduling stay independent."
   (defvar-local my/org-auto-sort nil)
   (put 'my/org-auto-sort 'safe-local-variable #'booleanp)
 
-  (defvar-local my/org--was-visible nil)
+  (defvar my/org--visible-sort-buffers nil)
+  (defvar my/org--capture-buffers nil)
   (defvar-local my/org--pending-sort nil)
+
+  (defun my/org--forget-capture ()
+    (setq my/org--capture-buffers (delq (current-buffer) my/org--capture-buffers)))
+
+  (defun my/org--track-capture ()
+    (if (bound-and-true-p org-capture-mode)
+        (progn
+          (cl-pushnew (current-buffer) my/org--capture-buffers)
+          (add-hook 'kill-buffer-hook #'my/org--forget-capture nil t))
+      (my/org--forget-capture)))
+
+  (add-hook 'org-capture-mode-hook #'my/org--track-capture)
 
   ;; `org-sort-entries' reorders text with `sort-subr', which invalidates
   ;; every position and marker pointing into the sorted region -- point
@@ -6547,28 +5518,26 @@ Reveal the entry and return non-nil if it could be located."
         (setq my/org--pending-sort nil)
         (when (and my/org-auto-sort
                    (get-buffer-window buf 'visible)
-                   (not (cl-some
-                         (lambda (b)
-                           (with-current-buffer b
-                             (bound-and-true-p org-capture-mode)))
-                         (buffer-list))))
+                   (not (seq-some #'buffer-live-p my/org--capture-buffers)))
           (my/org--sort-buffer)
           (when (buffer-modified-p)
             (save-buffer))))))
 
   (defun my/org--track-visibility (_frame)
-    (dolist (buf (buffer-list))
-      (with-current-buffer buf
-        (when (and my/org-auto-sort
-                   (not (buffer-base-buffer buf)))
-          (let ((visible (and (get-buffer-window buf 'visible) t)))
-            (when (and visible
-                       (not my/org--was-visible)
-                       (not my/org--pending-sort))
-              (setq my/org--pending-sort
-                    (run-with-idle-timer
-                     0 nil #'my/org--sort-when-idle buf)))
-            (setq my/org--was-visible visible))))))
+    "Schedule a sort only when a buffer first becomes visible."
+    (let (visible)
+      (walk-windows
+       (lambda (window)
+         (with-current-buffer (window-buffer window)
+           (when (and my/org-auto-sort (not (buffer-base-buffer)))
+             (cl-pushnew (current-buffer) visible)
+             (unless (or my/org--pending-sort
+                         (memq (current-buffer) my/org--visible-sort-buffers))
+               (setq my/org--pending-sort
+                     (run-with-idle-timer 0 nil #'my/org--sort-when-idle
+                                          (current-buffer)))))))
+       'no-minibuffer 'visible)
+      (setq my/org--visible-sort-buffers visible)))
 
   (add-hook 'window-buffer-change-functions #'my/org--track-visibility)
 
@@ -6645,18 +5614,46 @@ the lines even if the ranges do not overlap."
   (add-hook 'org-capture-prepare-finalize-hook 'my/org-add-id-if-scheduled-or-deadline)
 
   (defun my/org-add-ids-to-headlines-in-file ()
-    "Add ID properties to all headlines in the current file which
-        have scheduled or deadline and do not already have an ID."
+    "Backfill IDs for all planned entries, including outside a narrowing."
     (interactive)
-    (org-map-entries
-     (lambda ()
-       (when (or (org-entry-get nil "SCHEDULED")
-                 (org-entry-get nil "DEADLINE"))
-         (org-id-get-create)))))
+    (org-with-wide-buffer
+     (org-map-entries #'my/org-add-id-if-scheduled-or-deadline)))
 
-  (add-hook 'org-mode-hook
-            (lambda ()
-              (add-hook 'before-save-hook 'my/org-add-ids-to-headlines-in-file nil 'local)))
+  (defvar-local my/org--id-changes t
+    "Either t for the first save, a pair of change markers, or nil when clean.")
+
+  (defun my/org--track-changes (beg end _old-length)
+    "Record changed agenda sources and the range to check for missing IDs."
+    (with-current-buffer (or (buffer-base-buffer) (current-buffer))
+      (when (and my/org--agenda-editing buffer-file-name)
+        (cl-pushnew (current-buffer) my/org--agenda-changed-buffers))
+      (unless (eq my/org--id-changes t)
+        (if-let* ((bounds my/org--id-changes))
+            (progn
+              (when (< beg (car bounds)) (set-marker (car bounds) beg))
+              (when (> end (cdr bounds)) (set-marker (cdr bounds) end)))
+          (setq my/org--id-changes (cons (copy-marker beg) (copy-marker end t)))))))
+
+  (defun my/org--update-changed-ids ()
+    "Check complete entries touched since the last save."
+    (when my/org--id-changes
+      (if (eq my/org--id-changes t)
+          (my/org-add-ids-to-headlines-in-file)
+        (org-with-wide-buffer
+         ;; Removing a whole property drawer leaves BEG on the next heading.
+         (goto-char (max (point-min) (1- (car my/org--id-changes))))
+         (let ((beg (if (org-before-first-heading-p) (point-min)
+                      (org-entry-beginning-position))))
+           (goto-char (cdr my/org--id-changes))
+           (narrow-to-region beg (org-entry-end-position))
+           (org-map-entries #'my/org-add-id-if-scheduled-or-deadline))))
+      (setq my/org--id-changes nil)))
+
+  (defun my/org--enable-id-updates ()
+    (add-hook 'after-change-functions #'my/org--track-changes nil t)
+    (add-hook 'before-save-hook #'my/org--update-changed-ids nil t))
+
+  (add-hook 'org-mode-hook #'my/org--enable-id-updates)
   )
 ;; ;; -OrgPac
 
@@ -6787,55 +5784,97 @@ has no effect."
   (my/org-agenda-bind-refresh)
   (add-hook 'evil-collection-setup-hook #'my/org-agenda-bind-refresh)
 
-  (defun my/org-save-after-command (&rest _)
-    "Save Org changes, preserving the old diary and done files, then refresh."
-    (dolist (buffer (org-buffer-list))
-      (with-current-buffer buffer
-        (when (and buffer-file-name (buffer-modified-p)
-                   (not (+my/org-plan-protected-file-p buffer-file-name)))
-          (save-buffer))))
-    (when (fboundp 'org-id-locations-save)
-      (org-id-locations-save))
-    (when (derived-mode-p 'org-agenda-mode)
-      (org-agenda-redo t)))
+  (defvar my/org--agenda-batching nil)
 
+  (defun my/org--agenda-batch (command &rest args)
+    "Keep agenda markers valid until COMMAND finishes all nested edits."
+    (if my/org--agenda-batching
+        (apply command args)
+      (let ((my/org--agenda-batching t)
+            (my/org--agenda-changed-buffers nil))
+        (prog1 (apply command args)
+          (when my/org--agenda-changed-buffers
+            (dolist (buffer my/org--agenda-changed-buffers)
+              (when (buffer-live-p buffer)
+                (with-current-buffer buffer
+                  (when (and buffer-file-name (buffer-modified-p)
+                             (not (+my/org-plan-protected-file-p buffer-file-name)))
+                    (save-buffer)))))
+            (org-id-locations-save)
+            (when (derived-mode-p 'org-agenda-mode)
+              (org-agenda-redo t)))))))
+
+  (defun my/org--agenda-edit (command &rest args)
+    "Track source edits only for commands that should save automatically."
+    (let ((my/org--agenda-editing t))
+      (apply #'my/org--agenda-batch command args)))
+
+  (advice-add 'org-agenda-bulk-action :around #'my/org--agenda-batch)
   (dolist (command '(org-agenda-todo org-agenda-clock-in org-agenda-clock-out
                      org-agenda-clock-cancel org-agenda-schedule org-agenda-deadline))
-    (advice-add command :after #'my/org-save-after-command))
+    (advice-add command :around #'my/org--agenda-edit))
 
-  (run-with-timer 3 nil
-                  (lambda ()
-                    (with-eval-after-load 'org
-                      (require 'appt)
+  (require 'appt)
+  (defvar my/org--appt-entries nil "Appointments added by the last Org refresh.")
+  (defvar my/org--appt-refresh-timer nil)
+  (defvar my/org--appt-periodic-timer nil)
 
-                      (setq appt-display-interval '5) ;; warn every 5 minutes from t - appt-message-warning-time
-                      (setq
-                       appt-message-warning-time '15 ;; send first warning 15 minutes before appointment
-                       appt-display-mode-line nil ;; don't show in the modeline
-                       appt-display-format 'window) ;; pass warnings to the designated window function
-                      (setq appt-disp-window-function (function ct/appt-display-native))
+  (defun my/org--refresh-appointments ()
+    "Replace today's Org reminders, preserving manually added appointments."
+    (when (timerp my/org--appt-refresh-timer)
+      (cancel-timer my/org--appt-refresh-timer)
+      (setq my/org--appt-refresh-timer nil))
+    (let* ((other (seq-difference appt-time-msg-list my/org--appt-entries #'eq))
+           ;; Build separately so a failed scan leaves existing reminders intact.
+           (fresh (let ((appt-time-msg-list nil)
+                        (inhibit-message t))
+                    (org-agenda-to-appt t)
+                    appt-time-msg-list)))
+      (setq my/org--appt-entries (seq-difference fresh other #'equal)
+            appt-time-msg-list (appt-sort-list (append my/org--appt-entries other)))))
 
-                      (appt-activate 1) ;; activate appointment notification
+  (defun my/org--queue-appointment-refresh ()
+    "Coalesce source saves and agenda rebuilds into one scan."
+    (unless (timerp my/org--appt-refresh-timer)
+      (setq my/org--appt-refresh-timer
+            (run-at-time 0.5 nil #'my/org--refresh-appointments))))
 
-                      ;; brew install terminal-notifier
-                      (defun ct/appt-display-native (min-to-app _new-time msg)
-                        "Notify about an appointment in MIN-TO-APP minutes with MSG."
-                        (start-process
-                         "Appointment Alert"
-                         nil
-                         (executable-find "terminal-notifier")
-                         "-message" (format "%s" msg)
-                         "-title" (format "Appointment in %s minutes" min-to-app)
-                         "-sender" "org.gnu.Emacs"
-                         "-activate" "org.gnu.Emacs"))
-                      ;; Agenda-to-appointent hooks
-                      (run-at-time nil 900
-                                   (lambda ()
-                                     (setq appt-time-msg-list nil)
-                                     (org-agenda-to-appt)))
-                      (add-hook 'org-agenda-finalize-hook 'org-agenda-to-appt) ;; update appt list on agenda view
-                      )))
-  )
+  (defun my/org--refresh-after-save ()
+    (when (and (derived-mode-p 'org-mode)
+               (or (and (listp org-agenda-files) (member buffer-file-name org-agenda-files))
+                   (and (not (file-remote-p default-directory)) (org-agenda-file-p))))
+      (my/org--queue-appointment-refresh)))
+
+  (defun ct/appt-display-native (min-to-app _new-time msg)
+    "Notify about an appointment in MIN-TO-APP minutes with MSG."
+    (let ((title (format "Appointment in %s minutes" min-to-app))
+          (body (format "%s" msg)))
+      (cond
+       ((executable-find "terminal-notifier")
+        (start-process "Appointment Alert" nil "terminal-notifier"
+                       "-message" body "-title" title
+                       "-sender" "org.gnu.Emacs" "-activate" "org.gnu.Emacs"))
+       (*sys/mac*
+        (start-process "Appointment Alert" nil "/usr/bin/osascript" "-e"
+                       "on run argv
+                          display notification (item 2 of argv) with title (item 1 of argv)
+                        end run" "--" title body))
+       (t (message "%s — %s" title body)))))
+
+  (setq appt-display-interval 5
+        appt-message-warning-time 15
+        appt-display-mode-line nil
+        appt-display-format 'window
+        appt-disp-window-function #'ct/appt-display-native)
+  (appt-activate 1)
+  (add-hook 'org-agenda-finalize-hook #'my/org--queue-appointment-refresh)
+  (add-hook 'after-save-hook #'my/org--refresh-after-save)
+  ;; Cover midnight and edits made outside Emacs.
+  (when (timerp my/org--appt-periodic-timer)
+    (cancel-timer my/org--appt-periodic-timer))
+  (setq my/org--appt-periodic-timer
+        (run-at-time 3 900 #'my/org--refresh-appointments)))
+
 (use-package org-download
   :commands (org-download-clipboard org-download-delete org-download-image org-download-yank org-download-edit org-download-rename-at-point org-download-rename-last-file org-download-screenshot)
   :after org

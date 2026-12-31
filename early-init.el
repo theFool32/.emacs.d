@@ -1,5 +1,15 @@
 ;;; early-init.el --- -*- lexical-binding: t -*-
 
+;; On macOS 27 libgccjit infers an invalid macOS 18 deployment target.
+;; Limit the workaround to native Elisp builds, including async workers.
+(when (eq system-type 'darwin)
+  (with-eval-after-load 'comp
+    (when (and (not (getenv "MACOSX_DEPLOYMENT_TARGET"))
+               (not (seq-some (lambda (arg) (string-prefix-p "-mmacosx-version-min=" arg))
+                              native-comp-driver-options))
+               (string-prefix-p "27." (car (process-lines "/usr/bin/uname" "-r"))))
+      (add-to-list 'native-comp-driver-options "-mmacosx-version-min=26.0"))))
+
 ;; Skip handler lookups while loading, then restore TRAMP, compressed and
 ;; encrypted file support.  Keep handlers registered during startup.
 (defvar +my/file-name-handler-alist file-name-handler-alist)
