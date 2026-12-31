@@ -2193,7 +2193,34 @@ kill all magit buffers for this repo."
               (kill-process process)
               (kill-buffer buf)))))))
   (setq magit-display-buffer-function #'+magit-display-buffer-fn)
-  (setq magit-diff-refine-hunk (quote all))
+
+  ;; Resolve Apple's Git launcher once instead of on every Magit subprocess.
+  ;; Keep custom and remote Git executables untouched.
+  (when (and *sys/mac* (equal magit-git-executable "/usr/bin/git"))
+    (let ((default-directory temporary-file-directory))
+      (when-let* ((git (ignore-errors
+                         (car (process-lines "/usr/bin/xcrun" "--find" "git"))))
+                  ((file-name-absolute-p git))
+                  ((file-executable-p git)))
+        (setq magit-git-executable git))))
+
+  ;; Compare words only when entering a hunk. Stop expanding additional
+  ;; files if a slow refresh has already spent half a second.
+  (setq magit-diff-refine-hunk t
+        magit-diff-expansion-threshold 0.5)
+
+  (defconst +magit-large-diff-visibility '(file . hide))
+  (defun +magit-fold-large-diff ()
+    "Start large patches folded, preserving sections opened by the user."
+    ;; Magit narrows to raw Git output here. No extra git show or line scan.
+    (when (derived-mode-p 'magit-revision-mode 'magit-diff-mode)
+      (let ((rules (remq +magit-large-diff-visibility
+                         magit-section-initial-visibility-alist)))
+        (setq-local magit-section-initial-visibility-alist
+                    (if (>= (- (point-max) (point-min)) (* 512 1024))
+                        (cons +magit-large-diff-visibility rules)
+                      rules)))))
+  (add-hook 'magit-diff-wash-diffs-hook #'+magit-fold-large-diff)
 
   (general-define-key :states '(normal)
                       :keymaps 'magit-mode-map
