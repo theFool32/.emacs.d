@@ -44,8 +44,8 @@ Enjoy hacking!
 
 ** macOS Desktop Startup
 
-After syncing this checkout to a Mac, install Emacs.app, Python 3,
-CaskaydiaCove Nerd Font and Sarasa Term SC. Prepare the configuration as
+After syncing this checkout to a Mac, install Emacs.app, Python 3, Xcode
+Command Line Tools, CaskaydiaCove Nerd Font and Sarasa Term SC. Prepare the configuration as
 described above, then preview the desktop setup:
 #+begin_src sh
 ~/.emacs.d/bin/install-emacs-daemon --dry-run
@@ -88,6 +88,10 @@ The script installs:
 - A small include in =~/.hammerspoon/init.lua=, if Hammerspoon is installed.
   It loads =macos/hammerspoon-emacs.lua= for =Ctrl-Cmd-.=; other bindings stay
   intact. Choose *Reload Config* in Hammerspoon once after installation.
+
+To reuse the daemon for Markdown files in Finder, select a =.md= file,
+press =Cmd-I=, choose *Emacs Client* under *Open with*, then click
+*Change All*. The installer leaves existing file associations untouched.
 
 Both launchers call =bin/emacs-client= through the generated app entry
 point. They focus an existing window without replacing its buffers, or

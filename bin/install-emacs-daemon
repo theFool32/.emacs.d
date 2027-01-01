@@ -216,6 +216,16 @@ def write_file(path, contents, backup, mode=0o644):
             os.unlink(temporary)
 
 
+def build_finder_client():
+    """Bridge Finder's open-document events to the existing client launcher."""
+    with tempfile.TemporaryDirectory() as directory:
+        binary = Path(directory) / "EmacsClient"
+        subprocess.run(["/usr/bin/xcrun", "clang", "-fobjc-arc", "-framework", "AppKit",
+                        str(REPOSITORY / "macos/emacs-client.m"), "-o", str(binary)],
+                       check=True)
+        return binary.read_bytes()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emacs-app", type=Path, default=None,
@@ -287,6 +297,7 @@ def main():
             raise RuntimeError("Restart cancelled; save modified buffers and finish active sessions:\n  "
                                + "\n  ".join(blockers))
 
+    finder_client = build_finder_client()
     backup_root = config_root / "var/desktop-backups"
     backup_root.mkdir(parents=True, exist_ok=True)
     backup = Path(tempfile.mkdtemp(prefix=datetime.datetime.now().strftime("%Y%m%d-"),
@@ -296,12 +307,13 @@ def main():
         write_file(custom, custom_data, backup)
     write_file(config_root / "var/emacs-desktop.json",
                (json.dumps({"app": str(app)}, indent=2) + "\n").encode(), backup, 0o600)
-    write_file(client_app / "Contents/Info.plist",
-               (REPOSITORY / "macos/emacs-client-app.plist").read_bytes(), backup)
     # GUI applications do not inherit the shell's PATH or Python installation.
     executable = ("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " "
                   + shlex.quote(str(config_root / "bin/emacs-client")) + ' "$@"\n')
     write_file(client_app / "Contents/MacOS/emacs-client", executable.encode(), backup, 0o755)
+    write_file(client_app / "Contents/MacOS/EmacsClient", finder_client, backup, 0o755)
+    write_file(client_app / "Contents/Info.plist",
+               (REPOSITORY / "macos/emacs-client-app.plist").read_bytes(), backup)
     icon = app / "Contents/Resources/Emacs.icns"
     if icon.exists():
         write_file(client_app / "Contents/Resources/Emacs.icns", icon.read_bytes(), backup)
