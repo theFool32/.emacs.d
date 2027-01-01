@@ -76,3 +76,4 @@ AGENTS.md
 *.eld
 agent/
 __pycache__
+vimish-fold/
